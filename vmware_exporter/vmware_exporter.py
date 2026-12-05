@@ -427,9 +427,11 @@ class VmwareCollector():
             tasks.append(self._vmware_get_hosts(metrics))
             tasks.append(self._vmware_get_host_perf_manager_metrics(metrics))
 
-        yield parallelize(*tasks)
-
-        yield self._vmware_disconnect()
+        try:
+            yield parallelize(*tasks)
+        finally:
+            # Release per-scrape resources on both success and failure.
+            yield self._vmware_disconnect()
 
         logging.info("Finished collecting metrics from {vsphere_host}".format(vsphere_host=vsphere_host))
 
@@ -584,12 +586,21 @@ class VmwareCollector():
         except vmodl.MethodFault as error:
             logging.error("Caught vmodl fault: {error}".format(error=error.msg))
             return None
+        except Exception as error:
+            # Log and absorb connection errors so branches settle cleanly.
+            logging.error("Unable to connect to vCenter {host}: {error}".format(
+                host=self.host, error=error))
+            return None
 
     @run_once_property
     @defer.inlineCallbacks
     def content(self):
         logging.info("Retrieving service instance content")
         connection = yield self.connection
+        if connection is None:
+            raise RuntimeError(
+                "Cannot retrieve service content: no connection to vCenter {}".format(self.host)
+            )
         content = yield threads.deferToThread(
             connection.RetrieveContent
         )
@@ -1136,8 +1147,9 @@ class VmwareCollector():
         performance stat example: cpu.usagemhz.LATEST
         """
         content = yield self.content
+        perf_counters = yield threads.deferToThread(lambda: content.perfManager.perfCounter)
         counter_info = {}
-        for counter in content.perfManager.perfCounter:
+        for counter in perf_counters:
             prefix = counter.groupInfo.key
             counter_full = "{}.{}.{}".format(prefix, counter.nameInfo.key, counter.rollupType)
             counter_info[counter_full] = counter.key
@@ -1145,15 +1157,48 @@ class VmwareCollector():
 
     @defer.inlineCallbacks
     def _vmware_disconnect(self):
-        """
-        Disconnect from Vcenter
-        """
-        connection = yield self.connection
-        yield threads.deferToThread(
-            connect.Disconnect,
-            connection,
-        )
-        del self.connection
+        """Disconnect from vCenter and clear per-scrape cached properties."""
+        connection = None
+        if 'connection' in self.__dict__:
+            try:
+                connection = yield self.connection
+            except Exception:
+                connection = None
+
+        if connection is not None:
+            try:
+                yield threads.deferToThread(connect.Disconnect, connection)
+            except Exception as error:
+                logging.warning("Error disconnecting from vCenter {host}: {error}".format(
+                    host=self.host, error=error))
+
+        session = getattr(self, '_session', None)
+        self._session = None
+        if session is not None:
+            try:
+                yield threads.deferToThread(
+                    session.delete,
+                    'https://{host}/rest/com/vmware/cis/session'.format(host=self.host),
+                    timeout=5,
+                )
+            except Exception as error:
+                logging.warning("Error logging out from vCenter {host}: {error}".format(
+                    host=self.host, error=error))
+            try:
+                yield threads.deferToThread(session.close)
+            except Exception:
+                pass
+
+        for name in ('connection', 'content', 'session', 'tags', '_tagIDs',
+                     '_tagNames', '_attachedObjectsOnTags', 'datastore_inventory',
+                     'host_system_inventory', 'vm_inventory', 'datacenter_inventory',
+                     'datastore_labels', 'host_labels', 'vm_tags', 'host_tags',
+                     'datastore_tags', 'vm_labels', 'counter_ids',
+                     'datastoresCustomAttributesLabelNames',
+                     'hostsCustomAttributesLabelNames',
+                     'vmsCustomAttributesLabelNames', 'datastoresCustomAttributes',
+                     'hostsCustomAttributes', 'vmsCustomAttributes'):
+            self.__dict__.pop(name, None)
 
     def _vmware_full_snapshots_list(self, snapshots):
         """
@@ -1223,7 +1268,7 @@ class VmwareCollector():
         """
         updates the datastore metric label names with custom attributes names
         """
-        self.updateMetricsLabelNames(ds_metrics, ['datastores'])
+        yield self.updateMetricsLabelNames(ds_metrics, ['datastores'])
 
         for datastore_id, datastore in results.items():
             try:
@@ -1373,7 +1418,7 @@ class VmwareCollector():
         """
         updates vm perf metrics label names with vms custom attributes names
         """
-        self.updateMetricsLabelNames(vm_metrics, ['vm_perf'])
+        yield self.updateMetricsLabelNames(vm_metrics, ['vm_perf'])
 
         specs = []
         for vm in virtual_machines.values():
@@ -1460,7 +1505,7 @@ class VmwareCollector():
             metric_names[counter_key] = perf_metric_name
 
         # Insert custom attributes names as metric labels
-        self.updateMetricsLabelNames(host_metrics, ['host_perf'])
+        yield self.updateMetricsLabelNames(host_metrics, ['host_perf'])
 
         specs = []
         for host in host_systems.values():
@@ -1514,7 +1559,7 @@ class VmwareCollector():
             customAttributesLabelNames = yield self.customAttributesLabelNames('vms')
 
         # Insert custom attributes names as metric labels
-        self.updateMetricsLabelNames(metrics, ['vms', 'vmguests', 'snapshots'])
+        yield self.updateMetricsLabelNames(metrics, ['vms', 'vmguests', 'snapshots'])
 
         for moid, row in virtual_machines.items():
             # Ignore vm if field "runtime.host" does not exist
@@ -1649,7 +1694,7 @@ class VmwareCollector():
             customAttributesLabelNames = yield self.hostsCustomAttributesLabelNames
 
         # Insert custom attributes names as metric labels
-        self.updateMetricsLabelNames(host_metrics, ['hosts'])
+        yield self.updateMetricsLabelNames(host_metrics, ['hosts'])
 
         for host_id, host in results.items():
             try:
