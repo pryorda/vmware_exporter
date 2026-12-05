@@ -8,6 +8,7 @@ import pytz
 from pyVmomi import vim, vmodl
 from twisted.internet import defer
 from twisted.internet.error import ReactorAlreadyRunning
+from twisted.python import failure
 from twisted.web.server import NOT_DONE_YET
 from twisted.web.resource import Resource
 
@@ -1729,3 +1730,35 @@ def test_version(capsys):
     captured = capsys.readouterr()
     assert captured.out.startswith("vmware_exporter")
     assert captured.err == ""
+
+
+@pytest_twisted.inlineCallbacks
+def test_disconnect_logout_and_close_session():
+    """Per-scrape REST session must be logged out and closed."""
+    from vmware_exporter import vmware_exporter as ve
+
+    collector = ve.VmwareCollector(
+        'vcenter.example', 'user', 'pass',
+        {'vms': False, 'vmguests': False, 'snapshots': False,
+         'datastores': False, 'hosts': False},
+        5000,
+    )
+    session = mock.Mock()
+    collector._session = session
+
+    calls = []
+
+    def sync_defer(fn, *args, **kwargs):
+        calls.append((fn, args))
+        try:
+            return defer.succeed(fn(*args, **kwargs))
+        except Exception:
+            return defer.fail(failure.Failure())
+
+    with mock.patch.object(ve.threads, 'deferToThread', sync_defer):
+        yield collector._vmware_disconnect()
+
+    assert collector._session is None
+    assert any(fn == session.delete and args[0].endswith('/rest/com/vmware/cis/session')
+               for fn, args in calls)
+    assert any(fn == session.close for fn, args in calls)

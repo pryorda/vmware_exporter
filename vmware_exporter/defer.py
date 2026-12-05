@@ -7,6 +7,10 @@ from twisted.internet import defer
 from twisted.python import failure
 
 
+# Sentinel for a Deferred that has not fired yet (None is a valid result).
+_UNSET = object()
+
+
 class BranchingDeferred(defer.Deferred):
 
     '''
@@ -43,31 +47,49 @@ class BranchingDeferred(defer.Deferred):
     '''
 
     def __init__(self):
-        self.callbacks = []
-        self.result = None
+        # Keep branch state private; Deferred owns callbacks in newer Twisted.
+        defer.Deferred.__init__(self)
+        self._branches = []
+        self.result = _UNSET
 
     def callback(self, result):
         self.result = result
-        while self.callbacks:
-            self.callbacks.pop(0).callback(result)
+        branches, self._branches = self._branches, []
+        for d in branches:
+            if not d.called:
+                d.callback(result)
 
     def errback(self, err):
+        if not isinstance(err, failure.Failure):
+            err = failure.Failure(err)
         self.result = err
-        while self.callbacks:
-            self.callbacks.pop(0).errback(err)
+        branches, self._branches = self._branches, []
+        for d in branches:
+            if not d.called:
+                d.errback(err)
+
+    def _new_branch(self, configure):
+        d = defer.Deferred()
+        configure(d)
+        if self.result is _UNSET:
+            self._branches.append(d)
+        elif isinstance(self.result, failure.Failure):
+            d.errback(self.result)
+        else:
+            d.callback(self.result)
+        return d
 
     def addCallbacks(self, *args, **kwargs):
-        if self.result is None:
-            d = defer.Deferred()
-            d.addCallbacks(*args, **kwargs)
-            self.callbacks.append(d)
-            return
+        return self._new_branch(lambda d: d.addCallbacks(*args, **kwargs))
 
-        if isinstance(self.result, failure.Failure):
-            defer.fail(self.result).addCallbacks(*args, **kwargs)
-            return
+    def addCallback(self, *args, **kwargs):
+        return self._new_branch(lambda d: d.addCallback(*args, **kwargs))
 
-        defer.succeed(self.result).addCallbacks(*args, **kwargs)
+    def addErrback(self, *args, **kwargs):
+        return self._new_branch(lambda d: d.addErrback(*args, **kwargs))
+
+    def addBoth(self, *args, **kwargs):
+        return self._new_branch(lambda d: d.addBoth(*args, **kwargs))
 
 
 class run_once_property(object):
@@ -97,5 +119,9 @@ class run_once_property(object):
 
 @defer.inlineCallbacks
 def parallelize(*args):
-    results = yield defer.DeferredList(args, fireOnOneErrback=True)
+    # Wait for all branches to settle before raising the first failure.
+    results = yield defer.DeferredList(args, fireOnOneErrback=False, consumeErrors=True)
+    index = next((i for i, (ok, _) in enumerate(results) if not ok), None)
+    if index is not None:
+        raise defer.FirstError(results[index][1], index)
     return tuple(r[1] for r in results)
